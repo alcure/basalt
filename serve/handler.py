@@ -669,12 +669,12 @@ def make_handler(target: Service | Router):
                                                            "message": "the model is in maintenance"}})
                             return
                         admitted.append(service)
-                self._post_admitted(path)
+                self._post_admitted(path, own_what)
             finally:
                 for service in reversed(admitted):
                     service.end_work()
 
-        def _post_admitted(self, path):
+        def _post_admitted(self, path, own_what=None):
             if path in ("/unload", "/load", "/api/monitor/clear") and not self._control_body():
                 return
             if path == "/api/monitor/clear":
