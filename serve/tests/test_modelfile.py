@@ -234,7 +234,8 @@ class Cli(Tmp):
             if made[0].done:
                 raise KeyboardInterrupt
             real_sleep(0.01)
-        with mock.patch.object(sys, "argv", ["server", *argv]), mock.patch.object(server, "serve", return_value=mock.MagicMock()), \
+        # A free port: the station may already serve something on the default one.
+        with mock.patch.object(sys, "argv", ["server", "--port", "0", *argv]), mock.patch.object(server, "serve", return_value=mock.MagicMock()), \
                 mock.patch.object(server, "Registry", Spy), mock.patch.object(server.time, "sleep", sleep):
             try:
                 return types.SimpleNamespace(code=server.main())

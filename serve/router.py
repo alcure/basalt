@@ -288,10 +288,10 @@ class Router:
     def preload(self, svc) -> None:
         """Load `svc` through the queue, with no request behind it."""
         with self.cv:
-            if any(service.maintenance for service in self.services):
-                return                                  # startup must not bypass a maintenance reservation
             if self.external_sleep is not None or self._sleep_control:
                 raise GpuBusy("GPU control is held; POST /wake before loading a model")
+            if any(service.maintenance for service in self.services):
+                return                                  # startup must not bypass a maintenance reservation
             self.queue.append(Turn(svc, holds=False))
             self._start_worker()
             self.cv.notify_all()
