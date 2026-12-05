@@ -10,16 +10,23 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/model/route_flags.hpp"
+#include "basalt/models/deepseek41/attn_index.hpp"
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/meta.hpp"
 #include "models/deepseek41/model.hpp"
 
+#include <cuda_runtime.h>
+
 #include <cstdint>
 #include <cstdlib>
+#include <vector>
 
 namespace basalt::models::deepseek41 {
 namespace {
+
+constexpr float kRoutePriorBare = 0.1f;   // --route-prior alone: on the biased score, which runs about 0.5 to 3
 
 class Adapter final : public model::ModelAdapter {
 public:
@@ -35,23 +42,7 @@ public:
         return {key + ".prof", key + "-dspark.prof"};
     }
 
-    model::Result load(const model::LoadRequest& req, std::unique_ptr<model::LoadedModel>& out) const override {
-        if (req.paths.empty()) return {model::Status::Error, "deepseek41: no model path"};
-        auto m = std::make_unique<DsModel>();
-        std::string err;
-        if (!m->load(req.paths.front(), err)) return {model::Status::Error, "deepseek41: " + err};
-        CacheFormat fmt = CacheFormat::Fp8;
-        if (!req.kv.empty() && !ctxp::cache_format(req.kv, fmt)) return {model::Status::Error, "deepseek41: --kv " + req.kv + ": fp8 or fp16"};
-        m->set_cache_format(fmt);
-        if (!m->resolve_context(req.max_context, err)) return {model::Status::Error, err};
-        m->set_diag_dump(req.diag_dump);
-        m->set_diag_tier(req.diag_tier_ram, req.diag_tier_vram);
-        m->set_tiers(req);
-        if (!req.peer_devices.empty()) m->set_peer_device(req.peer_devices.front());
-        if (req.peer_devices.size() > 1) basalt::log::warn("basalt deepseek41", "one second card holds experts; later cards idle");
-        out = std::move(m);
-        return {};
-    }
+    std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<DsModel>(); }
 
     std::vector<model::SideTableSpec> side_tables(const model::ModelDesc&) const override {
         // the Engram table; its row geometry comes from the pack's meta.engram
@@ -81,20 +72,26 @@ public:
 
     PreTokenizer pretokenizer() const override { return {"joyai-llm", pretok_joyai}; }
 
-    int max_expert_cards() const override { return 1; }
+    /// Peer: the second cards hold experts, each a contiguous block of layers. Split: the layers divide between two cards.
+    int max_slots() const override { return kMaxRows; }   // one row each of a batch window
+    // the compressed caches always back from each card's pool (--kv-pool off is refused at the flags)
+    int pool_slots(const program::CommonOptions&) const override { return kMaxRows; }
+    // a prompt reads on the serving thread with the windows between its chunks (Session::prefill_beside_rows)
+    bool reads_beside(const program::CommonOptions&) const override { return false; }
+    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }   // peer/split; peer_ada: prefill_ffn.cu builds for sm_89
 
-    const char* model_name() const override { return "DeepSeek-V4.1-Flash"; }
 
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
-        (void) code;
-        if (a == "--no-prompt-skip") o.no_prompt_skip = true;
+        if (model::parse_route_flag(a, args, o.route, code)) {}
+        else if (a == "--no-prompt-skip") o.no_prompt_skip = true;
         else if (a == "--spec") { o.spec = std::atoi(args.next("--spec")); o.spec_given = true; }
+        else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
         else if (a == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
         else if (a == "--kv") o.kv = args.next("--kv");
+        else if (a == "--ple-io") o.ple_io = args.next("--ple-io");
         else if (a == "--draft-experts") o.draft_experts = std::atoi(args.next("--draft-experts"));
         else if (a == "--diag-drafter-gpu") o.drafter_device = std::atoi(args.next("--diag-drafter-gpu"));
         else if (a == "--diag-teacher") o.diag_teacher = true;
-        else if (a == "--diag-tier-frozen") o.diag_tier_frozen = true;
         else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");
         else return false;
         return true;
@@ -109,6 +106,14 @@ public:
                                "compressed rows and index keys) or fp16", o.kv.c_str());
             return 2;
         }
+        if (o.ple_io != "direct" && o.ple_io != "ram") {
+            basalt::log::error("basalt deepseek41", "--ple-io %s: direct (the default) or ram", o.ple_io.c_str());
+            return 2;
+        }
+        if (!o.kv_pool) {
+            basalt::log::error("basalt deepseek41", "--kv-pool off: DeepSeek's caches always back from each card's KV pool");
+            return 2;
+        }
         if (o.draft_experts < 0 || o.draft_experts > 128 || o.draft_experts % 32 != 0) {
             basalt::log::error("basalt deepseek41", "--draft-experts %d: 32, 64, 96 or 128, or 0 for all", o.draft_experts);
             return 2;
@@ -120,15 +125,21 @@ public:
         // the pack's drafter offers a whole block (the window policy takes the rows that pay) unless --spec caps it;
         // a token file drafts in its place
         if (!o.spec_given) {
-            o.spec = drafter ? kDsparkBlock + 1 : 0;
-            if (opened && !drafter) basalt::log::info("basalt deepseek41", "no dspark/gguf section: plain decode");
+            o.spec = drafter ? (o.suffix_draft > 0 ? kMaxT : kDsparkBlock + 1) : (o.suffix_draft > 0 ? kMaxT : 0);
+            if (opened && !drafter)
+                basalt::log::info("basalt deepseek41", "no dspark/gguf section: %s", o.spec >= 2 ? "prompt lookup" : "plain decode");
         }
-        if (o.spec >= 2 && o.spec_oracle.empty() && !drafter) {
+        if (o.spec >= 2 && o.spec_oracle.empty() && !drafter && o.suffix_draft <= 0) {
             basalt::log::warn("basalt deepseek41", "--spec %d off: the pack has no dspark/gguf section", o.spec);
             o.spec = 0;
         }
-        if (!opened || !file.load_meta(err)) return std::nullopt;
-        const core::Json* kv = file.meta().get("gguf_kv");
+        const bool meta = opened && file.load_meta(err);
+        const core::Json* kv = meta ? file.meta().get("gguf_kv") : nullptr;
+        const core::Json* geo = meta ? file.meta().get("geometry") : nullptr;
+        const core::Json* used = geo ? geo->get("expert_used_count") : nullptr;
+        if (const std::optional<int> c = model::finish_route_flags(o, used ? (int) used->num() : 0, kRoutePriorBare, "basalt deepseek41"))
+            return c;
+        if (!meta) return std::nullopt;
         const core::Json* native = kv ? kv->get("deepseek41.context_length") : nullptr;
         const ctxp::Plan p = ctxp::plan_context(o.max_context, native ? (int64_t) native->u64() : 0, UINT64_MAX, {}, fmt);
         if (p.error.empty()) return std::nullopt;
@@ -139,7 +150,7 @@ public:
     // The disk tier's records count positional cells; this model's caches keep compressed rows.
     model::TokenNames token_names() const override {
         return {{"<\xef\xbd\x9c" "end\xe2\x96\x81of\xe2\x96\x81sentence\xef\xbd\x9c>"}, "<\xef\xbd\x9cUser\xef\xbd\x9c>",
-                "<\xef\xbd\x9c" "deepseek_image\xef\xbd\x9c>", "", ""};   // its User token opens no reply
+                "<\xef\xbd\x9c" "deepseek_image\xef\xbd\x9c>", "", "", ""};   // its User token opens no reply
     }
 };
 

@@ -20,6 +20,11 @@ bool supported(int ggml_type);
 bool fits(int ggml_type, int64_t w_rows);
 /// Bytes of one expert's gate+up ([2*n_ff, n_embd]) or down ([n_embd, n_ff]) weights in `ggml_type`.
 size_t matrix_bytes(int ggml_type, int64_t rows, int64_t cols);
+/// Bytes MMQ reads past the end of a matrix of `cols` columns in `ggml_type`: its tile loads step along a row 256 values
+/// at a time, so the last row of a matrix whose rows are not a multiple of 256 values is read on to the next multiple
+/// (the activations there are zeros, so the products are unchanged).  A buffer MMQ reads a matrix from in place needs
+/// this many readable bytes after it, zeroed (a stray scale there could be a NaN, and NaN times zero is NaN).
+size_t read_past_bytes(int ggml_type, int64_t cols);
 /// A group buffer's slot for one expert's gate and up rows ([n_ff, n_embd] of `gate_type`, then of `up_type`):
 /// matrix_bytes of the [2 n_ff, n_embd] matrix when the types agree; otherwise rounded up to whole blocks of both
 /// types and 16 bytes, so the gate product and the up product each step from expert to expert in whole blocks.
@@ -56,7 +61,24 @@ struct Product {
     int64_t ld_dst = 0;
     /// The rows MMQ sizes its tile against (it takes its smallest tile of at least this many); 0: max_rows.
     int64_t opt_rows = 0;
+    /// Optional device array of `n` weight matrix pointers (one per expert); when set, overrides `w` + `expert_bytes`.
+    const void* const* w_ptrs = nullptr;
 };
+
+/// Optional per-expert NVFP4 FP32 scale tails {s_gate, s_up, s_down, 0} for `swiglu_clamped_quantize`.
+struct ClampedTails {
+    const uint8_t* const* ptrs = nullptr;
+    const uint8_t* blobs = nullptr;
+    size_t stride = 0, tail_off = 0;
+    const int32_t* bounds = nullptr;
+    int n = 0;
+};
+
+/// Fused clamped SwiGLU + q8_1 MMQ quantization (requires `n_ff % 4 == 0`): if `up == nullptr`, `gate` is split
+/// [rows][2 * n_ff] (gate then up); otherwise `gate` and `up` are separate [rows][n_ff] matrices. Output `xq` is
+/// quantized for weights of `d_type`. Set `exact_exp = true` for IEEE `expf` (and unclamped when `limit <= 0`).
+void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d_type, int64_t rows, int64_t n_ff,
+                             float limit, void* stream, const ClampedTails* tails = nullptr, bool exact_exp = false);
 
 /// Readies on the current device every tile `Context::run` may launch for weights of `ggml_type` with `w_rows` rows (its
 /// kernels loaded, their shared memory limit raised): done at a tile's first launch, that waits for the copies queued on
@@ -104,8 +126,17 @@ void gather_q2(const uint8_t* blob, void* gu_dst, void* d_dst, void* stream);
 /// group's {s_gate, s_up, s_down, 0} per expert and `bounds` its n + 1 row bounds (relative to these rows); then
 /// h = silu(s_gate g) * (s_up u) * s_down, so the down product's output carries s_down (q8_1 keeps an fp32 scale
 /// per 32 values, so the scaled H rounds to the same codes up to fp32 rounding of that scale).
+/// `form`: the softcapped SwiGLU of NativeExpertLayout (gate_softcap and up_softcap > 0: h = gate_softcap tanh(g /
+/// gate_softcap) sigmoid(g) up_softcap tanh(u / up_softcap) of the tail-scaled g and u, the native kernels' expression,
+/// then the s_down factor), each row's expert for the tail (`row_expert`, in place of a search of `bounds`), and the
+/// bytes from one expert's tail to the next (`tail_stride`, 0: 16, packed), so the tails can be read in the blobs.
+struct SwigluForm {
+    float gate_softcap = 0.0f, up_softcap = 0.0f;
+    const int32_t* row_expert = nullptr;
+    size_t tail_stride = 0;
+};
 void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream,
-            const float* tail = nullptr, const int32_t* bounds = nullptr, int n = 0);
+            const float* tail = nullptr, const int32_t* bounds = nullptr, int n = 0, const SwigluForm& form = {});
 
 /// dst[i] = i for i < n (the identity row map MMQ's MoE mode writes through).
 void iota(int32_t* dst, int64_t n, void* stream);

@@ -37,6 +37,15 @@ class EngineStarting(RuntimeError):
     """The engine has not said READY yet, so there is no context size to plan with (a 503)."""
 
 
+class ServerStarting(EngineStarting):
+    """The server is up but still checking its models, so what the request needs is not there yet (a 503 with
+    Retry-After)."""
+
+
+class ModelUnavailable(RuntimeError):
+    """The model's start-up checks failed, so the server never registered it; the message says why (a 503)."""
+
+
 class ModelBusy(RuntimeError):
     """A model control was refused because requests are active or queued."""
 
@@ -56,6 +65,10 @@ class ClientGone(Exception):
 
 class EngineStuck(RuntimeError):
     """The engine survived QUIT, terminate and kill."""
+
+
+class WakeBlocked(RuntimeError):
+    """A sleeping engine cannot wake yet: the VRAM its state needs is not free. The engine is untouched and stays asleep."""
 
 
 class GpuBusy(RuntimeError):
