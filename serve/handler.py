@@ -307,8 +307,12 @@ def make_handler(target: Service | Router):
             is still sending must not lose the answer to a reset.
             """
             try:
+                limit = min(shared.max_payload, router.front.max_payload)
+            except ServerStarting:
+                limit = shared.max_payload
+            try:
                 if self._chunked():
-                    self._read_chunked(svc.max_payload, keep=False)
+                    self._read_chunked(limit, keep=False)
                     return
                 length = int(self.headers.get("Content-Length", 0))
             except (BadBody, ValueError):
@@ -316,7 +320,7 @@ def make_handler(target: Service | Router):
                 return
             if length <= 0:
                 return
-            if length > svc.max_payload:
+            if length > limit:
                 self.close_connection = True
                 return
             left = length
